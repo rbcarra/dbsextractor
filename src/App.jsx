@@ -35,25 +35,52 @@ const getParam = (seg, unitPatterns) => {
   return null;
 };
 
-// Longest run of 0/+/-
+// Longest run of 0/+/- -- Correção 3: ignorar 5º símbolo (case marker)
 const extractContacts = (seg) => {
   const clean = seg.replace(/bipolar/gi,'').replace(/\bC[+\-]?(?=[\s\/])/gi,'');
   const matches = clean.match(/[0+\-]{2,}/g) || [];
-  return matches.sort((a,b) => b.length-a.length)[0] || '';
+  const best = matches.sort((a,b) => b.length-a.length)[0] || '';
+  // Se tiver 5 símbolos, o 5º é indicador de case (ex: "0-00+") — truncar para 4
+  // Truncar 5º símbolo APENAS se for '+' (indicador de case, ex: '0-00+')
+  return (best.length === 5 && best[4] === '+') ? best.slice(0, 4) : best;
 };
 
 const parseSide = (s) =>
-  /^(e|l|esq|left|esquerdo)/i.test((s||'').trim()) ? 'L' : 'R';
+  /^(e|l|esq|left|esquerdo|1$)/i.test((s||'').trim()) ? 'L' : 'R';
 
-const parseParams = (seg) => ({
-  contatos: extractContacts(seg),
-  amp:  getParam(seg, ['m[aA]', '[Vv](?![Hh][Zz])(?![a-zA-Z])']) ?? 0,
-  pw:   getParam(seg, ['\\bpw\\b', '(?<![a-zA-Z])ms\\b', '[\\xb5u\\u03bc]s', '\\bμs\\b']) ?? 60,
-  freq: getParam(seg, ['[Hh][Zz]\\b', '\\bfreq(?:u[eê]ncia)?\\b', '\\bfr\\b']) ?? 130,
-});
+// Correção 2: fallback sem unidade — menor entre 40-180 = pw, maior = freq
+const parseParams = (seg) => {
+  const amp  = getParam(seg, ['m[aA]', '[Vv](?![Hh][Zz])(?![a-zA-Z])']) ?? 0;
+  const pw   = getParam(seg, ['\\bpw\\b', '(?<![a-zA-Z])ms\\b', '[\\xb5u\\u03bc]s', '\\bμs\\b']);
+  const freq = getParam(seg, ['[Hh][Zz]\\b', '\\bfreq(?:u[eê]ncia)?\\b', '\\bfr\\b']);
+
+  let resolvedPw = pw ?? 60;
+  let resolvedFreq = freq ?? 130;
+
+  // Se ambos não foram encontrados com unidade, inferir pelos números soltos
+  if (pw === null && freq === null) {
+    const numRe = /(?<![,\d])(\d{2,3})(?![,\d])/g;
+    const nums = [];
+    let m;
+    while ((m = numRe.exec(seg)) !== null) {
+      const v = parseInt(m[1]);
+      if (v >= 40 && v <= 180 && Math.abs(v - amp) > 0.5) nums.push(v);
+    }
+    if (nums.length >= 2) {
+      nums.sort((a,b) => a-b);
+      resolvedPw   = nums[0];
+      resolvedFreq = nums[nums.length-1];
+    } else if (nums.length === 1) {
+      if (nums[0] < 100) resolvedPw = nums[0];
+      else resolvedFreq = nums[0];
+    }
+  }
+
+  return { contatos: extractContacts(seg), amp, pw: resolvedPw, freq: resolvedFreq };
+};
 
 // Line-by-line state machine
-// Accepts: "Grupo A:", "Lead 1 (E): ...", "Lead E: ...", "(E2): ..."
+// Correção 1: aceita "E 0-00 ...", "D 0-00 ...", "Lead1 ...", "Lead2 ..."
 const parseProgramming = (rawText) => {
   if (!rawText) return {};
   const result = {};
@@ -69,8 +96,7 @@ const parseProgramming = (rawText) => {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // Group header: "Grupo A", "Grupo B (algo):", "GRUPO C"
-    // Grupo numérico (1→A, 2→B, 3→C, 4→D) ou letra (A-D)
+    // Group header: "Grupo A", "Grupo 1" etc.
     const gm = line.match(/^grupo\s+([a-dA-D1-4])/i);
     if (gm) {
       const g = gm[1].toUpperCase();
@@ -78,22 +104,28 @@ const parseProgramming = (rawText) => {
       continue;
     }
 
-    // "Lead 1 (E): ..." or "Lead 2 (D1): ..."
+    // "Lead 1 (E): ..." ou "Lead 2 (D): ..."
     const m1 = line.match(/lead\s+(?:\d+\s+)?\(([^)]+)\)\s*[:](.*)/i);
     if (m1) { push(currentGroup, parseSide(m1[1]), parseParams(m1[2]||line)); continue; }
 
-    // "Lead E: ...", "Lead D: ...", "Lead E1: ...", "Lead (E): ..."
-    const m2 = line.match(/lead\s+(?:\()?([EDLRedlr]\d*)(?:\))?\s*[:/ ](.*)/i);
+    // "Lead E: ...", "Lead D1: ...", "Lead 1: ...", "Lead 2: ..."
+    const m2 = line.match(/lead\s*\(?([EDLRedlr12]\d*)\)?\s*[:/ ](.*)/i);
     if (m2) { push(currentGroup, parseSide(m2[1]), parseParams(m2[2]||line)); continue; }
 
-    // Interleaving continuation: "(E2): ...", "(D1): ..."
+    // Interleaving: "(E2): ...", "(D1): ..."
     const m3 = line.match(/^\(([EDLRedlr]\d*)\)\s*[:](.*)/i);
     if (m3) { push(currentGroup, parseSide(m3[1]), parseParams(m3[2]||line)); continue; }
+
+    // Correção 1: "E 0-00 2,8mA..." ou "D: 0-00 ..." sem palavra "Lead"
+    const m4 = line.match(/^([EDed])\s*[:.\s]\s*(.*)/);
+    if (m4 && !/^(eletrodo|desc)/i.test(line)) {
+      push(currentGroup, parseSide(m4[1]), parseParams(m4[2]||line)); continue;
+    }
   }
   return result;
 };
 
-// ─── CSV EXPORT ─────────────────────────────────────────────────────────────
+CSV EXPORT ─────────────────────────────────────────────────────────────
 const CSV_GKS   = ['A','B','C','D'];
 const CSV_SIDES = [['E','L'],['D','R']];
 
@@ -288,6 +320,7 @@ export default function App() {
   const [showCsvPreview, setShowCsvPreview] = useState(false);
   const [lastCapture,setLastCapture]= useState('');
   const [flash,      setFlash]      = useState(false);
+  const [visionLoading, setVisionLoading] = useState(false);
   const textPanelRef = useRef(null);
   const dividePanelRef = useRef(null);
 
@@ -663,18 +696,71 @@ export default function App() {
               {(() => {
                 const val = capturedForConsult.programming;
                 const isActive = fieldIdx===2 && !allFieldsDone;
+
+                const handleVisionImport = async (file) => {
+                  if (!file) return;
+                  setVisionLoading(true);
+                  try {
+                    const toBase64 = (f) => new Promise((res, rej) => {
+                      const r = new FileReader();
+                      r.onload = () => res(r.result.split(',')[1]);
+                      r.onerror = rej;
+                      r.readAsDataURL(f);
+                    });
+                    const b64 = await toBase64(file);
+                    const mediaType = file.type || 'image/jpeg';
+
+                    const resp = await fetch('https://api.anthropic.com/v1/messages', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        model: 'claude-sonnet-4-20250514',
+                        max_tokens: 1000,
+                        messages: [{
+                          role: 'user',
+                          content: [
+                            { type: 'image', source: { type: 'base64', media_type: mediaType, data: b64 } },
+                            { type: 'text', text: `Esta é uma tela de programadora de DBS. Extraia a configuração de estimulação de cada área/lead visível e retorne APENAS o texto no formato abaixo, sem explicações adicionais:\n\nGrupo A:\nLead E: [contatos] [amplitude] mA / pw [pw] / [freq] Hz\nLead D: [contatos] [amplitude] mA / pw [pw] / [freq] Hz\n\nSe houver múltiplos programas ou áreas, use Grupo B, C etc. Para eletrodos direcionais, use o formato de porcentagem dos contatos (ex: 3A+33% 3B+33% 3C+34%). Contatos cátodo são indicados com - e ânodo com +. Se houver interleaving, adicione uma linha (E2) ou (D2).` }
+                          ]
+                        }]
+                      })
+                    });
+                    const data = await resp.json();
+                    const text = (data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');
+                    if (text) {
+                      setCaptured(prev => ({
+                        ...prev,
+                        [consultIdx]: { ...(prev[consultIdx]||{}), programming: text }
+                      }));
+                    }
+                  } catch(e) {
+                    console.error('Vision error:', e);
+                  } finally {
+                    setVisionLoading(false);
+                  }
+                };
+
                 return (
                   <div className={`rounded-lg border p-2 transition-all ${isActive?'border-emerald-400/50 bg-emerald-400/5':'border-slate-700 bg-slate-800/40'}`}>
-                    <div className="flex items-center gap-1.5 mb-1 cursor-pointer" onClick={()=>setFieldIdx(2)}>
-                      <span className="text-[10px] font-black text-emerald-300">⚡ PROGRAMAÇÃO</span>
-                      {isActive && <span className="text-[9px] text-emerald-400/60 italic">← campo ativo</span>}
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="flex items-center gap-1.5 cursor-pointer" onClick={()=>setFieldIdx(2)}>
+                        <span className="text-[10px] font-black text-emerald-300">⚡ PROGRAMAÇÃO</span>
+                        {isActive && <span className="text-[9px] text-emerald-400/60 italic">← campo ativo</span>}
+                      </div>
+                      <label className={`flex items-center gap-1 px-2 py-0.5 rounded text-[9px] font-bold cursor-pointer transition-all ${visionLoading ? 'bg-slate-700 text-slate-500' : 'bg-violet-800 hover:bg-violet-700 text-violet-200'}`}
+                        title="Fotografar tela da programadora para extração automática">
+                        {visionLoading ? '⏳ Lendo...' : '📷 Foto'}
+                        <input type="file" accept="image/*" capture="environment" className="hidden"
+                          disabled={visionLoading}
+                          onChange={e => e.target.files?.[0] && handleVisionImport(e.target.files[0])} />
+                      </label>
                     </div>
                     <textarea
                       value={val||''}
                       onChange={e=>setCaptured(prev=>({...prev,[consultIdx]:{...(prev[consultIdx]||{}),programming:e.target.value}}))}
                       rows={4}
                       className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] font-mono text-slate-300 focus:outline-none focus:ring-1 focus:ring-emerald-400 resize-none leading-relaxed"
-                      placeholder="Lead E/D, Grupo A/B..."
+                      placeholder="Lead E/D, Grupo A/B... ou use 📷 para fotografar a programadora"
                     />
                   </div>
                 );
