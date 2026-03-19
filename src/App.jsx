@@ -125,7 +125,7 @@ const parseProgramming = (rawText) => {
   return result;
 };
 
-CSV EXPORT ─────────────────────────────────────────────────────────────
+// ─── CSV EXPORT ─────────────────────────────────────────────────
 const CSV_GKS   = ['A','B','C','D'];
 const CSV_SIDES = [['E','L'],['D','R']];
 
@@ -710,7 +710,7 @@ export default function App() {
                     const b64 = await toBase64(file);
                     const mediaType = file.type || 'image/jpeg';
 
-                    const resp = await fetch('https://api.anthropic.com/v1/messages', {
+                    const resp = await fetch('/api/claude', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -750,7 +750,7 @@ export default function App() {
                       <label className={`flex items-center gap-1 px-2 py-0.5 rounded text-[9px] font-bold cursor-pointer transition-all ${visionLoading ? 'bg-slate-700 text-slate-500' : 'bg-violet-800 hover:bg-violet-700 text-violet-200'}`}
                         title="Fotografar tela da programadora para extração automática">
                         {visionLoading ? '⏳ Lendo...' : '📷 Foto'}
-                        <input type="file" accept="image/*" capture="environment" className="hidden"
+                        <input type="file" accept="image/*" className="hidden"
                           disabled={visionLoading}
                           onChange={e => e.target.files?.[0] && handleVisionImport(e.target.files[0])} />
                       </label>
